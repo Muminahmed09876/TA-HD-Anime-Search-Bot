@@ -61,8 +61,8 @@ logger = logging.getLogger("pyrogram_channel_id_bot")
 # ============================================================
 # Top-Level Mode Switches (ON = True / OFF = False)
 # ============================================================
-USE_LOCAL_JSON_DATA = True       # True = Local JSON ON (MongoDB optional), False = Local JSON OFF (MongoDB required)
-USE_CONFIG_JSON_MODE = True      # True = config.json mode, False = ENV mode (Render/Koyeb + Flask + Ping)
+USE_LOCAL_JSON_DATA = False       # True = Local JSON ON (MongoDB optional), False = Local JSON OFF (MongoDB required)
+USE_CONFIG_JSON_MODE = False      # True = config.json mode, False = ENV mode (Render/Koyeb + Flask + Ping)
 COLLECTION_NAME = "bot_data_store"
 
 BASE_DIR = Path.cwd()
