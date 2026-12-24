@@ -61,8 +61,8 @@ logger = logging.getLogger("pyrogram_channel_id_bot")
 # ============================================================
 # Top-Level Mode Switches (ON = True / OFF = False)
 # ============================================================
-USE_LOCAL_JSON_DATA = False       # True = Local JSON ON (MongoDB optional), False = Local JSON OFF (MongoDB required)
-USE_CONFIG_JSON_MODE = False      # True = config.json mode, False = ENV mode (Render/Koyeb + Flask + Ping)
+USE_LOCAL_JSON_DATA = True       # True = Local JSON ON (MongoDB optional), False = Local JSON OFF (MongoDB required)
+USE_CONFIG_JSON_MODE = True      # True = config.json mode, False = ENV mode (Render/Koyeb + Flask + Ping)
 COLLECTION_NAME = "bot_data_store"
 
 BASE_DIR = Path.cwd()
@@ -3626,6 +3626,23 @@ async def check_channel_is_admin(client: Client) -> Tuple[bool, str]:
             "<b>Please add the bot as an Admin in Channel Settings &gt; Administrators.</b>",
         )
     except Exception as e:
+        # Fallback to native Telegram Bot API getChatMember (bypasses Pyrogram empty peer cache on Render!)
+        try:
+            me = await client.get_me()
+            bot_tok = BOT_TOKEN_2 if (sender_app is not None and client is sender_app) else BOT_TOKEN
+            status_str = await _native_bot_api_get_chat_member_status(bot_tok, CHANNEL_ID, me.id)
+            if status_str in ("administrator", "creator"):
+                CHANNEL_IS_ADMIN = True
+                return True, f"<b>✅ Bot is an Admin in Channel {CHANNEL_ID}.</b>"
+            if status_str:
+                CHANNEL_IS_ADMIN = False
+                return (
+                    False,
+                    f"<b>⚠️ Bot is not an Admin in Channel {CHANNEL_ID} yet!</b>\n"
+                    "<b>Please add the bot as an Admin in Channel Settings &gt; Administrators.</b>",
+                )
+        except Exception:
+            pass
         CHANNEL_IS_ADMIN = False
         return (
             False,
@@ -3660,6 +3677,44 @@ async def _watch_channel_admin_loop(client: Client) -> None:
 # ============================================================
 # Channel Forwarding via Bot 2 (Skip Missing/Deleted Messages Silently)
 # ============================================================
+_BOT_API_SESSION = None
+
+
+def _get_bot_api_session():
+    global _BOT_API_SESSION
+    if requests is None:
+        return None
+    if _BOT_API_SESSION is None:
+        sess = requests.Session()
+        try:
+            from requests.adapters import HTTPAdapter
+            adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10)
+            sess.mount("https://", adapter)
+        except Exception:
+            pass
+        _BOT_API_SESSION = sess
+    return _BOT_API_SESSION
+
+
+async def _native_bot_api_get_chat_member_status(
+    token: str, chat_id: int, user_id: int
+) -> Optional[str]:
+    sess = _get_bot_api_session()
+    if sess is None or not token:
+        return None
+    url = f"https://api.telegram.org/bot{token}/getChatMember"
+    try:
+        def _do_get():
+            return sess.get(url, params={"chat_id": chat_id, "user_id": user_id}, timeout=10)
+        resp = await asyncio.to_thread(_do_get)
+        data = resp.json()
+        if data.get("ok") and isinstance(data.get("result"), dict):
+            return str(data["result"].get("status") or "").lower()
+    except Exception as e:
+        logger.debug("Bot API getChatMember error (%s, %s): %s", chat_id, user_id, e)
+    return None
+
+
 async def _native_bot_api_copy_message(
     forward_client: Client,
     chat_id: int,
@@ -3668,13 +3723,13 @@ async def _native_bot_api_copy_message(
     protect_content: bool = False,
 ) -> Optional[int]:
     """
-    Uses Telegram Bot API's native copyMessage endpoint (preserving custom video cover
-    images, spoilers, captions, entities, and inline buttons identically on both
-    Render ENV mode and local config.json mode). Falls back to Pyrogram copy_message
-    if requests is unavailable.
+    Uses Telegram Bot API's native copyMessage endpoint over a persistent Keep-Alive
+    HTTPS session (much faster, preserves custom video cover images, spoilers,
+    captions, entities, and inline buttons identically on Render ENV and local config.json).
     """
     token = BOT_TOKEN_2 if (sender_app is not None and forward_client is sender_app) else BOT_TOKEN
-    if requests is not None and token:
+    sess = _get_bot_api_session()
+    if sess is not None and token:
         url = f"https://api.telegram.org/bot{token}/copyMessage"
         payload = {
             "chat_id": chat_id,
@@ -3682,20 +3737,27 @@ async def _native_bot_api_copy_message(
             "message_id": message_id,
             "protect_content": bool(protect_content),
         }
-        try:
-            def _do_post():
-                return requests.post(url, json=payload, timeout=20)
-            resp = await asyncio.to_thread(_do_post)
-            data = resp.json()
-            if data.get("ok") and isinstance(data.get("result"), dict):
-                return data["result"].get("message_id")
-            desc = str(data.get("description") or "")
-            if "message to copy not found" in desc.lower() or "message_id_invalid" in desc.lower():
-                logger.debug("Bot API copyMessage skipped missing msg_id=%s: %s", message_id, desc)
-                return None
-            logger.warning("Bot API copyMessage failed msg_id=%s: %s", message_id, desc)
-        except Exception as e:
-            logger.warning("Bot API copyMessage request error msg_id=%s: %s", message_id, e)
+        for attempt in range(2):
+            try:
+                def _do_post():
+                    return sess.post(url, json=payload, timeout=15)
+                resp = await asyncio.to_thread(_do_post)
+                data = resp.json()
+                if data.get("ok") and isinstance(data.get("result"), dict):
+                    return data["result"].get("message_id")
+                if data.get("error_code") == 429:
+                    retry_after = float((data.get("parameters") or {}).get("retry_after") or 1.0)
+                    await asyncio.sleep(min(retry_after, 10.0))
+                    continue
+                desc = str(data.get("description") or "")
+                if "message to copy not found" in desc.lower() or "message_id_invalid" in desc.lower():
+                    logger.debug("Bot API copyMessage skipped missing msg_id=%s: %s", message_id, desc)
+                    return None
+                logger.warning("Bot API copyMessage failed msg_id=%s: %s", message_id, desc)
+                break
+            except Exception as e:
+                logger.warning("Bot API copyMessage request error msg_id=%s: %s", message_id, e)
+                break
     # Fallback to Pyrogram copy_message
     copied = await forward_client.copy_message(
         chat_id=chat_id,
