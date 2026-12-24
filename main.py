@@ -61,8 +61,8 @@ logger = logging.getLogger("pyrogram_channel_id_bot")
 # ============================================================
 # Top-Level Mode Switches (ON = True / OFF = False)
 # ============================================================
-USE_LOCAL_JSON_DATA = False       # True = Local JSON ON (MongoDB optional), False = Local JSON OFF (MongoDB required)
-USE_CONFIG_JSON_MODE = False      # True = config.json mode, False = ENV mode (Render/Koyeb + Flask + Ping)
+USE_LOCAL_JSON_DATA = True       # True = Local JSON ON (MongoDB optional), False = Local JSON OFF (MongoDB required)
+USE_CONFIG_JSON_MODE = True      # True = config.json mode, False = ENV mode (Render/Koyeb + Flask + Ping)
 COLLECTION_NAME = "bot_data_store"
 
 BASE_DIR = Path.cwd()
@@ -3770,6 +3770,49 @@ async def _native_bot_api_copy_message(
     return None
 
 
+async def _restore_pyrogram_peers_from_mongo(client: Client, doc_key: str) -> int:
+    doc = _mongo_load_doc(doc_key)
+    if not isinstance(doc, dict):
+        return 0
+    rows = doc.get("p")
+    if not isinstance(rows, list) or not rows:
+        return 0
+    valid_tuples = []
+    for r in rows:
+        if isinstance(r, list) and len(r) == 5:
+            valid_tuples.append((r[0], r[1], r[2], r[3], r[4]))
+    if not valid_tuples:
+        return 0
+    try:
+        await client.storage.update_peers(valid_tuples)
+        await client.storage.save()
+        logger.info("Restored %s Pyrogram peer(s) from MongoDB (%s).", len(valid_tuples), doc_key)
+        return len(valid_tuples)
+    except Exception as e:
+        logger.warning("Failed to restore Pyrogram peers (%s): %s", doc_key, e)
+        return 0
+
+
+def _save_pyrogram_peers_to_mongo(client: Client, doc_key: str) -> int:
+    if not MONGO_CONNECTED or MONGO_COL is None:
+        return 0
+    try:
+        conn = getattr(client.storage, "conn", None)
+        if conn is None:
+            return 0
+        cur = conn.execute(
+            "SELECT id, access_hash, type, username, phone_number FROM peers "
+            "WHERE type IN ('channel', 'supergroup', 'group')"
+        )
+        rows = [[r[0], r[1], r[2], r[3], r[4]] for r in cur.fetchall()]
+        if rows:
+            _mongo_save_doc(doc_key, {"p": rows})
+            return len(rows)
+    except Exception as e:
+        logger.debug("Failed to save Pyrogram peers (%s): %s", doc_key, e)
+    return 0
+
+
 async def warmup_all_peers(bot1: Client, bot2: Optional[Client]) -> None:
     """
     On Render/Koyeb (fresh ephemeral filesystem on every deploy), Pyrogram starts
@@ -4941,6 +4984,7 @@ async def bot1_group_admin_watch(client: Client, cmu: ChatMemberUpdated) -> None
         chat = cmu.chat
         if not chat:
             return
+        _save_pyrogram_peers_to_mongo(client, "bot1_peers")
         gid = chat.id
         if ap_is_group_blocked(gid) or ap_is_group_connected(gid):
             return
@@ -5022,6 +5066,7 @@ async def channel_post_handler(client: Client, message: Message) -> None:
         slot = 2
     else:
         return
+    _save_pyrogram_peers_to_mongo(client, "bot1_peers")
     res = append_message_id_to_active(message.id, slot=slot)
     if res:
         uid, name, count = res
@@ -7918,7 +7963,13 @@ async def run_all_bots() -> None:
         await ensure_bot_username(sender_app)
 
     start_env_web_and_ping_services()
+    await _restore_pyrogram_peers_from_mongo(app, "bot1_peers")
+    if sender_app is not None:
+        await _restore_pyrogram_peers_from_mongo(sender_app, "bot2_peers")
     await warmup_all_peers(app, sender_app)
+    _save_pyrogram_peers_to_mongo(app, "bot1_peers")
+    if sender_app is not None:
+        _save_pyrogram_peers_to_mongo(sender_app, "bot2_peers")
 
     is_adm, adm_msg = await check_channel_is_admin(app)
     await notify_allowed_users(app, adm_msg)
