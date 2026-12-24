@@ -2045,9 +2045,7 @@ async def analyze_channel_messages_for_id(
             if mid not in ep_list:
                 ep_list.append(mid)
 
-    if missing_in_analysis:
-        remove_missing_msg_ids_from_record(unique_id, missing_in_analysis)
-        result["ordered_msg_ids"] = [x for x in ordered_ids if x not in missing_in_analysis]
+    # Auto-deletion of missing/invalid message IDs disabled so disconnected channels never wipe saved IDs
     result["qualities"] = qualities
     result["episodes"] = episodes
     return result
@@ -3662,6 +3660,85 @@ async def _watch_channel_admin_loop(client: Client) -> None:
 # ============================================================
 # Channel Forwarding via Bot 2 (Skip Missing/Deleted Messages Silently)
 # ============================================================
+async def _native_bot_api_copy_message(
+    forward_client: Client,
+    chat_id: int,
+    from_chat_id: int,
+    message_id: int,
+    protect_content: bool = False,
+) -> Optional[int]:
+    """
+    Uses Telegram Bot API's native copyMessage endpoint (preserving custom video cover
+    images, spoilers, captions, entities, and inline buttons identically on both
+    Render ENV mode and local config.json mode). Falls back to Pyrogram copy_message
+    if requests is unavailable.
+    """
+    token = BOT_TOKEN_2 if (sender_app is not None and forward_client is sender_app) else BOT_TOKEN
+    if requests is not None and token:
+        url = f"https://api.telegram.org/bot{token}/copyMessage"
+        payload = {
+            "chat_id": chat_id,
+            "from_chat_id": from_chat_id,
+            "message_id": message_id,
+            "protect_content": bool(protect_content),
+        }
+        try:
+            def _do_post():
+                return requests.post(url, json=payload, timeout=20)
+            resp = await asyncio.to_thread(_do_post)
+            data = resp.json()
+            if data.get("ok") and isinstance(data.get("result"), dict):
+                return data["result"].get("message_id")
+            desc = str(data.get("description") or "")
+            if "message to copy not found" in desc.lower() or "message_id_invalid" in desc.lower():
+                logger.debug("Bot API copyMessage skipped missing msg_id=%s: %s", message_id, desc)
+                return None
+            logger.warning("Bot API copyMessage failed msg_id=%s: %s", message_id, desc)
+        except Exception as e:
+            logger.warning("Bot API copyMessage request error msg_id=%s: %s", message_id, e)
+    # Fallback to Pyrogram copy_message
+    copied = await forward_client.copy_message(
+        chat_id=chat_id,
+        from_chat_id=from_chat_id,
+        message_id=message_id,
+        protect_content=protect_content,
+    )
+    if copied and getattr(copied, "id", None) and not getattr(copied, "empty", False):
+        return copied.id
+    return None
+
+
+async def warmup_all_peers(bot1: Client, bot2: Optional[Client]) -> None:
+    """
+    On Render/Koyeb (fresh ephemeral filesystem on every deploy), Pyrogram starts
+    with an empty peer cache. Warm up all known channels and groups immediately on
+    startup so bots auto-connect without needing to be re-added as admin.
+    """
+    target_ids: Set[int] = set()
+    for cid in (CHANNEL_ID, CHANNEL_ID_2, LOG_CHANNEL_ID):
+        if cid is not None:
+            target_ids.add(cid)
+    for ch in ap_get_force_sub_channels():
+        cid = _parse_channel_id(ch.get("id"))
+        if cid is not None:
+            target_ids.add(cid)
+    c_groups, b_groups = ap_get_groups()
+    for g in c_groups + b_groups:
+        gid = _parse_channel_id(g.get("id"))
+        if gid is not None:
+            target_ids.add(gid)
+
+    for cl_name, cl in (("Bot 1", bot1), ("Bot 2", bot2)):
+        if cl is None:
+            continue
+        for tid in sorted(target_ids):
+            try:
+                await cl.get_chat(tid)
+                logger.debug("Warmed up peer %s on %s", tid, cl_name)
+            except Exception as e:
+                logger.debug("Peer warmup skipped for %s on %s: %s", tid, cl_name, e)
+
+
 async def _forward_specific_msg_ids(
     forward_client: Client,
     target_user_id: int,
@@ -3727,14 +3804,15 @@ async def _forward_specific_msg_ids(
         up_mid = ap_get_global_file_id("up")
         if up_mid:
             try:
-                copied_up = await forward_client.copy_message(
+                copied_up_id = await _native_bot_api_copy_message(
+                    forward_client,
                     chat_id=target_user_id,
                     from_chat_id=LOG_CHANNEL_ID,
                     message_id=up_mid,
                     protect_content=effective_restrict,
                 )
-                if copied_up and getattr(copied_up, "id", None):
-                    sent_bot_msg_ids.append(copied_up.id)
+                if copied_up_id:
+                    sent_bot_msg_ids.append(copied_up_id)
             except Exception as e:
                 logger.warning("Failed to send global UP file (%s): %s", up_mid, e)
 
@@ -3742,25 +3820,19 @@ async def _forward_specific_msg_ids(
     missing_fwd_ids: Set[int] = set()
     for mid in ordered_ids:
         try:
-            fwd_msg = await forward_client.copy_message(
+            copied_mid = await _native_bot_api_copy_message(
+                forward_client,
                 chat_id=target_user_id,
                 from_chat_id=source_ch_id,
                 message_id=mid,
                 protect_content=effective_restrict,
             )
-            if isinstance(fwd_msg, list):
-                valid_fm = [fm for fm in fwd_msg if fm and getattr(fm, "id", None) and not getattr(fm, "empty", False)]
-                if not valid_fm:
-                    missing_fwd_ids.add(mid)
-                    continue
-                for fm in valid_fm:
-                    sent_bot_msg_ids.append(fm.id)
-            elif fwd_msg and getattr(fwd_msg, "id", None) and not getattr(fwd_msg, "empty", False):
-                sent_bot_msg_ids.append(fwd_msg.id)
+            if copied_mid:
+                sent_bot_msg_ids.append(copied_mid)
+                sent_count += 1
             else:
                 missing_fwd_ids.add(mid)
                 continue
-            sent_count += 1
         except RPCError as e:
             err_str = str(e)
             if "MESSAGE_ID_INVALID" in err_str or "MESSAGE_IDS_EMPTY" in err_str or "400" in err_str:
@@ -3770,22 +3842,22 @@ async def _forward_specific_msg_ids(
                 logger.warning("Skipping msg_id=%s due to RPCError: %s", mid, e)
             continue
 
-    if missing_fwd_ids and unique_id:
-        remove_missing_msg_ids_from_record(unique_id, missing_fwd_ids)
+    # Auto-deletion of missing/invalid message IDs disabled so disconnected channels never wipe saved IDs
 
     # Global file DOWN (direct copy, NOT forward)
     if send_global_files and LOG_CHANNEL_ID is not None:
         down_mid = ap_get_global_file_id("down")
         if down_mid:
             try:
-                copied_down = await forward_client.copy_message(
+                copied_down_id = await _native_bot_api_copy_message(
+                    forward_client,
                     chat_id=target_user_id,
                     from_chat_id=LOG_CHANNEL_ID,
                     message_id=down_mid,
                     protect_content=effective_restrict,
                 )
-                if copied_down and getattr(copied_down, "id", None):
-                    sent_bot_msg_ids.append(copied_down.id)
+                if copied_down_id:
+                    sent_bot_msg_ids.append(copied_down_id)
             except Exception as e:
                 logger.warning("Failed to send global DOWN file (%s): %s", down_mid, e)
 
@@ -7784,6 +7856,7 @@ async def run_all_bots() -> None:
         await ensure_bot_username(sender_app)
 
     start_env_web_and_ping_services()
+    await warmup_all_peers(app, sender_app)
 
     is_adm, adm_msg = await check_channel_is_admin(app)
     await notify_allowed_users(app, adm_msg)
