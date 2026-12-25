@@ -2151,6 +2151,45 @@ def build_pagination_rows(
     return rows
 
 
+def paginate_items_with_jump(
+    items: list,
+    page: int,
+    jump: int,
+    per_page: int,
+    prev_cb_builder,
+    next_cb_builder,
+    jump_cb_builder,
+) -> Tuple[list, int, int, int, int, int, List[List[InlineKeyboardButton]]]:
+    """
+    Unified pagination helper (10 items/page by default) with dynamic jump steps
+    (10+ -> 1,5 | 20+ -> 1,5,10 | 30+ -> 1,5,10,15).
+    Returns: (slice_items, start_idx, page, max_page, total_pages, active_jump, nav_rows)
+    """
+    total = len(items)
+    eff_per_page = max(1, int(per_page))
+    max_page = max(0, (total - 1) // eff_per_page) if total else 0
+    total_pages = max_page + 1
+    cur_page = max(0, min(int(page), max_page))
+    active_jump = normalize_jump_for_pages(jump, total_pages)
+
+    start_idx = cur_page * eff_per_page
+    end_idx = min(start_idx + eff_per_page, total)
+    slice_items = items[start_idx:end_idx]
+
+    next_page = compute_next_page_with_jump(cur_page, max_page, active_jump, +1)
+    prev_page = compute_next_page_with_jump(cur_page, max_page, active_jump, -1)
+
+    nav_rows = build_pagination_rows(
+        page=cur_page,
+        max_page=max_page,
+        jump=active_jump,
+        prev_cb=prev_cb_builder(prev_page, active_jump),
+        next_cb=next_cb_builder(next_page, active_jump),
+        jump_cb_builder=lambda s: jump_cb_builder(cur_page, s),
+    )
+    return slice_items, start_idx, cur_page, max_page, total_pages, active_jump, nav_rows
+
+
 def format_numbered_items_message(
     header_title: str,
     subtitle: str,
@@ -4332,6 +4371,10 @@ def render_filter_buttons_page(
         jump_cb_builder=lambda s: f"{page_cb_prefix}|none|{page}|{s}",
     )
     kb_rows.extend(nav_rows)
+    if mode == "edit":
+        kb_rows.insert(
+            0, [InlineKeyboardButton("🔍 Search Button to Edit", callback_data="fe_search_open")]
+        )
     return text, InlineKeyboardMarkup(kb_rows)
 
 
@@ -4614,31 +4657,45 @@ def render_filter_node_edit_menu(
 
     kb_rows.append([InlineKeyboardButton("📋 Code", callback_data=f"fe_code|{path_s}")])
 
-    for s_idx, sub_node in enumerate(subs):
+    sub_slice, sub_start, sub_page, _, sub_total_pages, sub_jump, sub_nav_rows = (
+        paginate_items_with_jump(
+            subs,
+            page=page_s,
+            jump=jump_s,
+            per_page=FILTER_PER_PAGE,
+            prev_cb_builder=lambda pv, j: f"febtn|{cat_key}|{pv}|{path_s}|{j}|{root_path_s}",
+            next_cb_builder=lambda nx, j: f"febtn|{cat_key}|{nx}|{path_s}|{j}|{root_path_s}",
+            jump_cb_builder=lambda pg, s: f"febtn|{cat_key}|{pg}|{path_s}|{s}|{root_path_s}",
+        )
+    )
+    for offset, sub_node in enumerate(sub_slice):
+        s_idx = sub_start + offset
         sub_path_s = f"{path_s},{s_idx}" if path_s else str(s_idx)
         sub_title_clean = display_clean_title(sub_node["title"])
         sub_label = (
-            f"↳ {sub_title_clean} ▶"
+            f"{s_idx + 1}. ↳ {sub_title_clean} ▶"
             if sub_node.get("subs")
-            else f"↳ {sub_title_clean}"
+            else f"{s_idx + 1}. ↳ {sub_title_clean}"
         )
         kb_rows.append(
             [
                 InlineKeyboardButton(
                     sub_label,
-                    callback_data=f"febtn|{cat_key}|0|{sub_path_s}|{jump_s}|{root_path_s}",
+                    callback_data=f"febtn|{cat_key}|0|{sub_path_s}|{sub_jump}|{root_path_s}",
                 )
             ]
         )
+    kb_rows.extend(sub_nav_rows)
 
     kb_rows.append([InlineKeyboardButton("🔙 Back", callback_data=list_back_cb)])
 
+    sub_page_info = f" (Page {sub_page + 1}/{sub_total_pages})" if sub_total_pages > 1 else ""
     text = (
         f"<b>🛠 Filter Button Edit</b>\n\n"
         f"<b>• Title: {html.escape(node['title'])}</b>\n"
         f"<b>• Filter UID: {uid_disp}</b>\n"
         f"<b>• Linked ID/Link: {linked_disp}</b>\n"
-        f"<b>• Sub-buttons: {len(subs)}</b>"
+        f"<b>• Sub-buttons: {len(subs)}{sub_page_info}</b>"
     )
     return text, InlineKeyboardMarkup(kb_rows)
 
@@ -4920,7 +4977,12 @@ async def filter_mode_handler(client: Client, message: Message) -> None:
         "<b>• Codes: [s], [l], [i], [i,l,s], [i,s,l], [s,i]</b>\n"
         "<b>• Search: search name</b>",
         reply_markup=InlineKeyboardMarkup(
-            [[InlineKeyboardButton("✏️ Edit Filter", callback_data="fe_open_menu")]]
+            [
+                [
+                    InlineKeyboardButton("✏️ Edit Filter", callback_data="fe_open_menu"),
+                    InlineKeyboardButton("🔍 Search", callback_data="fe_search_open"),
+                ]
+            ]
         ),
     )
 
@@ -5185,6 +5247,7 @@ async def callback_handler(client: Client, cb: CallbackQuery) -> None:
         "cid_pick|",
         "ap|",
         "fe_open_menu",
+        "fe_search_open",
         "fepage|",
         "febtn|",
         "fe_title|",
@@ -6088,23 +6151,41 @@ async def callback_handler(client: Client, cb: CallbackQuery) -> None:
                 await safe_answer(cb, "No episodes found.", alert=True)
                 return
             sess["ep_names"] = ep_names
-            ep_lines = [f"{idx + 1}. {ep_lbl}" for idx, ep_lbl in enumerate(ep_names)]
+            req_page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            req_jump = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 1
+            ep_slice, ep_start, ep_page, _, ep_total_pages, _, ep_nav_rows = (
+                paginate_items_with_jump(
+                    ep_names,
+                    page=req_page,
+                    jump=req_jump,
+                    per_page=FILTER_PER_PAGE,
+                    prev_cb_builder=lambda pv, j: f"b1opt|ep|{s_key}|{pv}|{j}",
+                    next_cb_builder=lambda nx, j: f"b1opt|ep|{s_key}|{nx}|{j}",
+                    jump_cb_builder=lambda pg, s: f"b1opt|ep|{s_key}|{pg}|{s}",
+                )
+            )
+            ep_lines = [
+                f"{ep_start + off + 1}. {ep_lbl}" for off, ep_lbl in enumerate(ep_slice)
+            ]
             rows: List[List[InlineKeyboardButton]] = []
-            for idx, ep_lbl in enumerate(ep_names):
+            for off, ep_lbl in enumerate(ep_slice):
+                idx = ep_start + off
                 rows.append(
                     [
                         InlineKeyboardButton(
-                            ep_lbl,
+                            f"{idx + 1}. {ep_lbl}",
                             callback_data=f"b1pick|ep|{s_key}|{idx}",
                         )
                     ]
                 )
+            rows.extend(ep_nav_rows)
             rows.append(
                 [InlineKeyboardButton("🔙 Back", callback_data=f"b1opt|root|{s_key}")]
             )
+            sub_hdr = f"Page {ep_page + 1}/{ep_total_pages} | Total: {len(ep_names)}"
             txt = format_numbered_items_message(
                 header_title=f"📺 {name}",
-                subtitle="Select an Episode:",
+                subtitle=sub_hdr,
                 numbered_lines=ep_lines,
             )
             await safe_edit_message(cb.message, txt, InlineKeyboardMarkup(rows))
@@ -6117,23 +6198,41 @@ async def callback_handler(client: Client, cb: CallbackQuery) -> None:
                 await safe_answer(cb, "No qualities found.", alert=True)
                 return
             sess["q_names"] = q_names
-            q_lines = [f"{idx + 1}. {q_lbl}" for idx, q_lbl in enumerate(q_names)]
+            req_page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            req_jump = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 1
+            q_slice, q_start, q_page, _, q_total_pages, _, q_nav_rows = (
+                paginate_items_with_jump(
+                    q_names,
+                    page=req_page,
+                    jump=req_jump,
+                    per_page=FILTER_PER_PAGE,
+                    prev_cb_builder=lambda pv, j: f"b1opt|q|{s_key}|{pv}|{j}",
+                    next_cb_builder=lambda nx, j: f"b1opt|q|{s_key}|{nx}|{j}",
+                    jump_cb_builder=lambda pg, s: f"b1opt|q|{s_key}|{pg}|{s}",
+                )
+            )
+            q_lines = [
+                f"{q_start + off + 1}. {q_lbl}" for off, q_lbl in enumerate(q_slice)
+            ]
             rows = []
-            for idx, q_lbl in enumerate(q_names):
+            for off, q_lbl in enumerate(q_slice):
+                idx = q_start + off
                 rows.append(
                     [
                         InlineKeyboardButton(
-                            q_lbl,
+                            f"{idx + 1}. {q_lbl}",
                             callback_data=f"b1pick|q|{s_key}|{idx}",
                         )
                     ]
                 )
+            rows.extend(q_nav_rows)
             rows.append(
                 [InlineKeyboardButton("🔙 Back", callback_data=f"b1opt|root|{s_key}")]
             )
+            sub_hdr = f"Page {q_page + 1}/{q_total_pages} | Total: {len(q_names)}"
             txt = format_numbered_items_message(
                 header_title=f"🎬 {name}",
-                subtitle="Select a Quality:",
+                subtitle=sub_hdr,
                 numbered_lines=q_lines,
             )
             await safe_edit_message(cb.message, txt, InlineKeyboardMarkup(rows))
@@ -6417,6 +6516,15 @@ async def callback_handler(client: Client, cb: CallbackQuery) -> None:
         return
 
     # ---------- Filter Mode Edit (Allowed Users Only) ----------
+    if data == "fe_search_open":
+        await safe_answer(cb)
+        st["search_mode"] = "edit"
+        if cb.message:
+            await cb.message.reply_text(
+                "<b>🔍 Send the filter button name you want to search &amp; edit:</b>"
+            )
+        return
+
     if data == "fe_open_menu":
         if not st.get("filter_mode"):
             await safe_answer(cb, "⚠️ Enable /filter first.", alert=True)
